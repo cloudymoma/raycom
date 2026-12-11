@@ -23,7 +23,8 @@ esBatchBytes := 10485760
 esNumThread := 2
 esIsIgnoreInsecureSSL := false
 isBasic := true
-bqWriteMethod := fileloads # streaming, fileloads
+bqWriteMethod := fileloads # streaming, fileloads, storage-write-api, storage-api-at-least-once
+bq_write_method_norm = $(subst storageapiatleastonce,storage-api-at-least-once,$(subst storagewriteapi,storage-write-api,$(subst file-loads,fileloads,$(subst streaming-inserts,streaming,$(subst _,-,$(strip $(bqWriteMethod)))))))
 
 clean:
 	@mvn clean
@@ -80,11 +81,11 @@ mvn -Pdataflow-runner compile exec:java \
         --esNumThread=$(esNumThread) \
         --esIsIgnoreInsecureSSL=$(esIsIgnoreInsecureSSL) \
         --defaultWorkerLogLevel=INFO \
-        --jobName=$(job)-$(bqWriteMethod) \
+        --jobName=$(job)-$(bq_write_method_norm) \
         $(1) \
         --region=$(region) \
         --isBasic=$(isBasic) \
-        --bqWriteMethod=$(bqWriteMethod)"
+        --bqWriteMethod=$(bq_write_method_norm)"
 endef
 
 dfup: build
@@ -94,7 +95,7 @@ df: build
 	@$(call run_dataflow,)
 
 # gcloud cancel/drain take a JOB_ID, not a job name, so look up the active job's ID by name
-active_job_id = $$(gcloud dataflow jobs list --region=$(region) --status=active --filter="name=$(job)-$(strip $(bqWriteMethod))" --format="value(id)")
+active_job_id = $$(gcloud dataflow jobs list --region=$(region) --status=active --filter="name=$(job)-$(bq_write_method_norm)" --format="value(id)")
 
 cancel:
 	@gcloud dataflow jobs cancel $(active_job_id) --region=$(region)

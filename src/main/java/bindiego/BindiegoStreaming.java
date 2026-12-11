@@ -4,11 +4,14 @@ import  bindiego.BindiegoStreamingOptions;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.Serializable;
 import java.nio.charset.StandardCharsets;
 import java.nio.channels.Channels;
 import java.nio.channels.ReadableByteChannel;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.HashMap;
 import java.util.concurrent.TimeUnit;
@@ -40,6 +43,8 @@ import org.apache.beam.sdk.extensions.avro.io.AvroIO;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO.Write.CreateDisposition;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO.Write.WriteDisposition;
+import org.apache.beam.sdk.io.gcp.bigquery.BigQueryInsertError;
+import org.apache.beam.sdk.io.gcp.bigquery.BigQueryStorageApiInsertError;
 import org.apache.beam.sdk.io.gcp.bigquery.InsertRetryPolicy;
 import org.apache.beam.sdk.io.gcp.bigquery.TableRowJsonCoder;
 import org.apache.beam.sdk.io.gcp.bigquery.WriteResult;
@@ -111,6 +116,8 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import bindiego.io.WindowedFilenamePolicy;
@@ -351,6 +358,9 @@ public class BindiegoStreaming {
     }
 
     static void run(BindiegoStreamingOptions options) throws Exception {
+        // Validate write method upfront for both basic and full pipeline modes.
+        BigQueryIO.Write.Method bqWriteMethod = resolveBqWriteMethod(options.getBqWriteMethod());
+
         // FileSystems.setDefaultPipelineOptions(options);
 
         Pipeline p = Pipeline.create(options);
@@ -864,34 +874,12 @@ public class BindiegoStreaming {
                                 new SerializableFunction<String, TableSchema>() {
                                     @Override
                                     public TableSchema apply(String jsonPath) {
-                                        TableSchema tableSchema = new TableSchema();
-                                        List<TableFieldSchema> fields = new ArrayList<>();
                                         SchemaParser schemaParser = new SchemaParser();
-                                        JSONObject jsonSchema;
-
                                         try {
-                                            jsonSchema = schemaParser.parseSchema(jsonPath);
-
-                                            JSONArray bqSchemaJsonArray =
-                                                jsonSchema.getJSONArray(BIGQUERY_SCHEMA);
-
-                                            for (int i = 0; i < bqSchemaJsonArray.length(); i++) {
-                                                JSONObject inputField = bqSchemaJsonArray.getJSONObject(i);
-                                                TableFieldSchema field =
-                                                    new TableFieldSchema()
-                                                        .setName(inputField.getString(NAME))
-                                                        .setType(inputField.getString(TYPE));
-                                                if (inputField.has(MODE)) {
-                                                    field.setMode(inputField.getString(MODE));
-                                                }
-
-                                                fields.add(field);
-                                            }
-                                            tableSchema.setFields(fields);
+                                            return parseSchema(schemaParser.parseSchema(jsonPath));
                                         } catch (Exception e) {
                                             throw new RuntimeException(e);
                                         }
-                                        return tableSchema;
                                     }
                                 }))
                             .withTimePartitioning(
@@ -981,92 +969,426 @@ public class BindiegoStreaming {
                 }).withOutputTags(STR_OUT, TupleTagList.of(STR_FAILURE_OUT))
             );
 
+            TableSchema bqSchema = parseSchema(options.getBqSchema().get().toString());
+            Map<String, JsonFieldSpec> jsonFieldSpecs = extractJsonFieldSpecs(bqSchema);
+
             PCollection<TableRow> bqData = strData.get(STR_OUT)
                 .apply("Decode json str to Bigquery TableRow",
-                    ParDo.of(new DoFn<String, TableRow>() {
-                        @ProcessElement
-                        public void processElement(ProcessContext ctx) {
-                            String dataStr = ctx.element();
+                    ParDo.of(new DecodeFirebaseJsonToTableRow(jsonFieldSpecs, bqWriteMethod)));
 
-                            TableRow row = new TableRow();
-
-                            try {
-                                row = TableRowJsonCoder.of().decode(
-                                    new ByteArrayInputStream(dataStr.getBytes(StandardCharsets.UTF_8)), 
-                                    Context.OUTER);
-
-                                if (row.containsKey("perf_ts")) {
-                                    row.remove("perf_ts");
-                                }
-
-                                // REVISIT: check your original data here, it has to be seconds in order to ingest into BQ
-                                row.set("event_ts",
-                                    // TimeUnit.MILLISECONDS.toSeconds(
-                                    TimeUnit.MICROSECONDS.toSeconds(
-                                        Long.parseLong(row.get("event_timestamp").toString())));
-
-                                logger.info("Tablerow: " + row.toString());
-                            } catch (IOException ex) {
-                                logger.error("Failed to produce Bigquery table row", ex);
-                            }
-                            
-                            ctx.output(row);
-                        }
-                    })  
-            );
-
-            if (options.getBqWriteMethod().equals("fileloads")) {
-                bqData.apply("FILE_LOADS into Bigquery",
-                    BigQueryIO.writeTableRows()
-                        .withSchema(parseSchema(options.getBqSchema().get().toString()))
-                        .withTimePartitioning(
-                            new TimePartitioning().setField("event_ts")
-                                .setType("DAY")
-                                .setExpirationMs(null)
-                        )
-                        .withCreateDisposition(CreateDisposition.CREATE_IF_NEEDED)
-                        .withWriteDisposition(WriteDisposition.WRITE_APPEND)
-                        .to(options.getBqOutputTable())
-                        .withMethod(BigQueryIO.Write.Method.FILE_LOADS)
-                        .withAutoSharding()
-                        .withTriggeringFrequency(Duration.standardMinutes(5))
-                        .withCustomGcsTempLocation(options.getGcsTempLocation())
-                );
-            } else { // streaming
-                WriteResult writeResult = bqData.apply("STREAMING_INSERTS into Bigquery",
-                    BigQueryIO.writeTableRows()
-                        //.withJsonSchema(GCSUtils.getGcsFileAsString(options.getBqSchema().get().toString())) // I presume there is a bug, sigh
-                        .withSchema(parseSchema(options.getBqSchema().get().toString()))
-                        .withTimePartitioning(
-                            new TimePartitioning().setField("event_ts")
-                                .setType("DAY")
-                                .setExpirationMs(null)
-                        )
-                        .withCreateDisposition(CreateDisposition.CREATE_IF_NEEDED)
-                        .withWriteDisposition(WriteDisposition.WRITE_APPEND)
-                        .to(options.getBqOutputTable())
-                        .withExtendedErrorInfo()
-                        //.withoutValidation()
-                        .withMethod(BigQueryIO.Write.Method.STREAMING_INSERTS)
-                        .withAutoSharding()
-                        //.withMethod(BigQueryIO.Write.Method.STORAGE_WRITE_API) // ONLY for batch
-                        .withFailedInsertRetryPolicy(InsertRetryPolicy.retryTransientErrors())
-                        .withCustomGcsTempLocation(options.getGcsTempLocation())
-                );
-
-                //TODO: either deal with WriteResult or backup the data right after read from Pubsub
-            }
+            writeBasicModeToBigQuery(bqData, bqSchema, bqWriteMethod, options);
 
             p.run();
         }
     }
 
+    static WriteResult writeBasicModeToBigQuery(
+            PCollection<TableRow> bqData,
+            TableSchema bqSchema,
+            BigQueryIO.Write.Method bqWriteMethod,
+            BindiegoStreamingOptions options) {
+        WriteResult writeResult = bqData.apply(
+            bqWriteMethod.name() + " into Bigquery",
+            buildBasicModeBigQueryWrite(bqSchema, bqWriteMethod, options));
+
+        if (bqWriteMethod == BigQueryIO.Write.Method.STORAGE_WRITE_API
+                || bqWriteMethod == BigQueryIO.Write.Method.STORAGE_API_AT_LEAST_ONCE) {
+            writeResult
+                .getFailedStorageApiInserts()
+                .apply(
+                    "Log failed Storage Write API inserts",
+                    ParDo.of(new LogFailedStorageApiInserts()));
+        } else if (bqWriteMethod == BigQueryIO.Write.Method.STREAMING_INSERTS) {
+            writeResult
+                .getFailedInsertsWithErr()
+                .apply(
+                    "Log failed streaming inserts",
+                    ParDo.of(new LogFailedStreamingInserts()));
+        }
+
+        return writeResult;
+    }
+
+    static long resolveStorageWriteApiTriggeringFrequencySec(Integer triggerSec) {
+        if (triggerSec == null) {
+            return 60L;
+        }
+        if (triggerSec <= 0) {
+            throw new IllegalArgumentException(
+                "storageWriteApiTriggeringFrequencySec must be > 0, got: " + triggerSec);
+        }
+        return triggerSec.longValue();
+    }
+
+    static BigQueryIO.Write<TableRow> buildBasicModeBigQueryWrite(
+            TableSchema bqSchema,
+            BigQueryIO.Write.Method bqWriteMethod,
+            BindiegoStreamingOptions options) {
+        TimePartitioning timePartitioning =
+            new TimePartitioning()
+                .setField("event_ts")
+                .setType("DAY")
+                .setExpirationMs(null);
+
+        BigQueryIO.Write<TableRow> baseWrite =
+            BigQueryIO.writeTableRows()
+                .withSchema(bqSchema)
+                .withTimePartitioning(timePartitioning)
+                .withCreateDisposition(CreateDisposition.CREATE_IF_NEEDED)
+                .withWriteDisposition(WriteDisposition.WRITE_APPEND)
+                .to(options.getBqOutputTable());
+
+        if (bqWriteMethod == BigQueryIO.Write.Method.FILE_LOADS) {
+            return baseWrite
+                .withMethod(BigQueryIO.Write.Method.FILE_LOADS)
+                .withAutoSharding()
+                .withTriggeringFrequency(Duration.standardMinutes(5))
+                .withCustomGcsTempLocation(options.getGcsTempLocation());
+        } else if (bqWriteMethod == BigQueryIO.Write.Method.STORAGE_WRITE_API) {
+            long triggeringFrequencySec =
+                resolveStorageWriteApiTriggeringFrequencySec(
+                    options.getStorageWriteApiTriggeringFrequencySec());
+            return baseWrite
+                .withMethod(BigQueryIO.Write.Method.STORAGE_WRITE_API)
+                .withAutoSharding()
+                .withTriggeringFrequency(Duration.standardSeconds(triggeringFrequencySec));
+        } else if (bqWriteMethod == BigQueryIO.Write.Method.STORAGE_API_AT_LEAST_ONCE) {
+            return baseWrite
+                .withMethod(BigQueryIO.Write.Method.STORAGE_API_AT_LEAST_ONCE);
+        } else { // STREAMING_INSERTS
+            return baseWrite
+                .withExtendedErrorInfo()
+                .withMethod(BigQueryIO.Write.Method.STREAMING_INSERTS)
+                .withAutoSharding()
+                .withFailedInsertRetryPolicy(InsertRetryPolicy.retryTransientErrors())
+                .withCustomGcsTempLocation(options.getGcsTempLocation());
+        }
+    }
+
+    static String formatFailedRowSummary(TableRow row) {
+        if (row == null) {
+            return "event_name=null, event_timestamp=null, event_ts=null";
+        }
+        return "event_name=" + row.get("event_name")
+            + ", event_timestamp=" + row.get("event_timestamp")
+            + ", event_ts=" + row.get("event_ts");
+    }
+
+    static class LogFailedStorageApiInserts extends DoFn<BigQueryStorageApiInsertError, Void> {
+        private static final long serialVersionUID = 1L;
+        private final Counter failedInserts =
+            Metrics.counter(LogFailedStorageApiInserts.class, "bq_storage_api_failed_inserts");
+
+        @ProcessElement
+        public void processElement(ProcessContext ctx) {
+            BigQueryStorageApiInsertError err = ctx.element();
+            failedInserts.inc();
+            logger.error(
+                "BigQuery Storage Write API insert failed: {} ({})",
+                err.getErrorMessage(),
+                formatFailedRowSummary(err.getRow()));
+        }
+    }
+
+    static class LogFailedStreamingInserts extends DoFn<BigQueryInsertError, Void> {
+        private static final long serialVersionUID = 1L;
+        private final Counter failedInserts =
+            Metrics.counter(LogFailedStreamingInserts.class, "bq_streaming_failed_inserts");
+
+        @ProcessElement
+        public void processElement(ProcessContext ctx) {
+            BigQueryInsertError err = ctx.element();
+            failedInserts.inc();
+            logger.error(
+                "BigQuery streaming insert failed: {} ({})",
+                err.getError(),
+                formatFailedRowSummary(err.getRow()));
+        }
+    }
+
+    /** Serializable metadata describing BigQuery JSON-typed fields in a TableSchema. */
+    static final class JsonFieldSpec implements Serializable {
+        private static final long serialVersionUID = 1L;
+        private final boolean jsonLeaf;
+        private final boolean repeated;
+        private final Map<String, JsonFieldSpec> nestedFields;
+
+        private JsonFieldSpec(
+                boolean jsonLeaf, boolean repeated, Map<String, JsonFieldSpec> nestedFields) {
+            this.jsonLeaf = jsonLeaf;
+            this.repeated = repeated;
+            this.nestedFields = nestedFields;
+        }
+
+        static JsonFieldSpec jsonLeaf(boolean repeated) {
+            return new JsonFieldSpec(true, repeated, Collections.emptyMap());
+        }
+
+        static JsonFieldSpec recordContainer(
+                boolean repeated, Map<String, JsonFieldSpec> nestedFields) {
+            return new JsonFieldSpec(false, repeated, nestedFields);
+        }
+
+        boolean isJsonLeaf() {
+            return jsonLeaf;
+        }
+
+        boolean isRepeated() {
+            return repeated;
+        }
+
+        Map<String, JsonFieldSpec> getNestedFields() {
+            return nestedFields;
+        }
+    }
+
+    /**
+     * Decodes a Firebase/GA4 JSON event string into a BigQuery {@link TableRow} and normalizes
+     * native BigQuery {@code JSON}-typed columns for the selected {@link BigQueryIO.Write.Method}.
+     */
+    static class DecodeFirebaseJsonToTableRow extends DoFn<String, TableRow> {
+        private static final long serialVersionUID = 1L;
+        private static final long EPOCH_SECONDS_UPPER_BOUND = 100_000_000_000L;
+        private final Map<String, JsonFieldSpec> jsonFieldSpecs;
+        private final BigQueryIO.Write.Method writeMethod;
+        private final Counter decodeErrors =
+            Metrics.counter(DecodeFirebaseJsonToTableRow.class, "decode_errors");
+        private transient ObjectMapper objectMapper;
+
+        DecodeFirebaseJsonToTableRow(
+                Map<String, JsonFieldSpec> jsonFieldSpecs,
+                BigQueryIO.Write.Method writeMethod) {
+            this.jsonFieldSpecs = jsonFieldSpecs != null ? jsonFieldSpecs : Collections.emptyMap();
+            this.writeMethod = writeMethod != null ? writeMethod : BigQueryIO.Write.Method.STREAMING_INSERTS;
+        }
+
+        @Setup
+        public void setup() {
+            this.objectMapper = createStrictObjectMapper();
+        }
+
+        private ObjectMapper getObjectMapper() {
+            if (this.objectMapper == null) {
+                this.objectMapper = createStrictObjectMapper();
+            }
+            return this.objectMapper;
+        }
+
+        private static ObjectMapper createStrictObjectMapper() {
+            return new ObjectMapper().enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+        }
+
+        TableRow decodeAndNormalize(String dataStr) throws IOException {
+            if (dataStr == null || dataStr.trim().isEmpty()) {
+                throw new IOException("Empty or null JSON payload");
+            }
+
+            ObjectMapper mapper = getObjectMapper();
+            TableRow row = mapper.readValue(dataStr, TableRow.class);
+
+            if (row == null) {
+                throw new IOException("Decoded JSON payload is null; expected a JSON object");
+            }
+
+            row.remove("perf_ts");
+
+            boolean isStorageWriteApi =
+                writeMethod == BigQueryIO.Write.Method.STORAGE_WRITE_API
+                    || writeMethod == BigQueryIO.Write.Method.STORAGE_API_AT_LEAST_ONCE;
+            Object rawEventTimestamp = row.get("event_timestamp");
+            if (rawEventTimestamp != null) {
+                // event_timestamp is in microseconds; event_ts is stored at whole-second precision.
+                long eventTsSeconds = TimeUnit.MICROSECONDS.toSeconds(
+                    Long.parseLong(rawEventTimestamp.toString()));
+                if (isStorageWriteApi) {
+                    // Beam's TableRowToStorageApiProto interprets numeric Long TIMESTAMP values
+                    // as epoch microseconds, whereas FILE_LOADS and STREAMING_INSERTS interpret
+                    // them as epoch seconds.
+                    row.set("event_ts", TimeUnit.SECONDS.toMicros(eventTsSeconds));
+                } else {
+                    row.set("event_ts", eventTsSeconds);
+                }
+            } else if (isStorageWriteApi) {
+                Object rawEventTs = row.get("event_ts");
+                if (rawEventTs instanceof Integer || rawEventTs instanceof Long) {
+                    long numericEventTs = ((Number) rawEventTs).longValue();
+                    // Integer/Long values below 1e11 represent epoch seconds (years 1970..5138);
+                    // scale to epoch microseconds so TableRowToStorageApiProto does not treat them
+                    // as 1970 timestamps.
+                    if (Math.abs(numericEventTs) < EPOCH_SECONDS_UPPER_BOUND) {
+                        row.set("event_ts", TimeUnit.SECONDS.toMicros(numericEventTs));
+                    }
+                }
+            }
+
+            if (!jsonFieldSpecs.isEmpty()) {
+                normalizeMap(
+                    row, jsonFieldSpecs, requiresStringifiedJson(writeMethod), mapper);
+            }
+
+            return row;
+        }
+
+        @SuppressWarnings("unchecked")
+        private static void normalizeMap(
+                Map<String, Object> record,
+                Map<String, JsonFieldSpec> specs,
+                boolean stringify,
+                ObjectMapper mapper) throws JsonProcessingException {
+            for (Map.Entry<String, Object> entry : record.entrySet()) {
+                Object value = entry.getValue();
+                if (value == null) {
+                    continue;
+                }
+                JsonFieldSpec spec = specs.get(entry.getKey().toLowerCase(Locale.ROOT));
+                if (spec == null) {
+                    continue;
+                }
+                if (spec.isJsonLeaf()) {
+                    if (spec.isRepeated() && value instanceof List) {
+                        List<Object> items = (List<Object>) value;
+                        List<Object> normalized = new ArrayList<>(items.size());
+                        for (Object item : items) {
+                            normalized.add(normalizeJsonValue(item, stringify, mapper));
+                        }
+                        entry.setValue(normalized);
+                    } else {
+                        entry.setValue(normalizeJsonValue(value, stringify, mapper));
+                    }
+                } else {
+                    if (spec.isRepeated() && value instanceof List) {
+                        for (Object item : (List<Object>) value) {
+                            if (item instanceof Map) {
+                                normalizeMap(
+                                    (Map<String, Object>) item,
+                                    spec.getNestedFields(),
+                                    stringify,
+                                    mapper);
+                            }
+                        }
+                    } else if (value instanceof Map) {
+                        normalizeMap(
+                            (Map<String, Object>) value,
+                            spec.getNestedFields(),
+                            stringify,
+                            mapper);
+                    }
+                }
+            }
+        }
+
+        private static Object normalizeJsonValue(
+                Object value, boolean stringify, ObjectMapper mapper)
+                throws JsonProcessingException {
+            if (value == null) {
+                return null;
+            }
+            if (value instanceof String) {
+                String str = (String) value;
+                String trimmed = str.trim();
+                if ((trimmed.startsWith("{") && trimmed.endsWith("}"))
+                        || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+                    try {
+                        Object parsed = mapper.readValue(str, Object.class);
+                        if (parsed instanceof Map || parsed instanceof List) {
+                            return stringify ? str : parsed;
+                        }
+                    } catch (JsonProcessingException ignored) {
+                        // Treat as a regular string scalar below.
+                    }
+                }
+                return stringify ? mapper.writeValueAsString(str) : str;
+            }
+            return stringify ? mapper.writeValueAsString(value) : value;
+        }
+
+        @ProcessElement
+        public void processElement(ProcessContext ctx) {
+            String dataStr = ctx.element();
+            try {
+                TableRow row = decodeAndNormalize(dataStr);
+                logger.debug("Tablerow: " + row.toString());
+                ctx.output(row);
+            } catch (IOException | NumberFormatException ex) {
+                decodeErrors.inc();
+                logger.error("Failed to produce Bigquery table row", ex);
+            }
+        }
+    }
+
+    static BigQueryIO.Write.Method resolveBqWriteMethod(String bqWriteMethod) {
+        if (bqWriteMethod == null || bqWriteMethod.trim().isEmpty()) {
+            return BigQueryIO.Write.Method.STREAMING_INSERTS;
+        }
+        switch (bqWriteMethod.trim().toLowerCase(Locale.ROOT)) {
+            case "fileloads":
+            case "file-loads":
+            case "file_loads":
+                return BigQueryIO.Write.Method.FILE_LOADS;
+            case "storage-write-api":
+            case "storage_write_api":
+            case "storagewriteapi":
+                return BigQueryIO.Write.Method.STORAGE_WRITE_API;
+            case "storage-api-at-least-once":
+            case "storage_api_at_least_once":
+            case "storageapiatleastonce":
+                return BigQueryIO.Write.Method.STORAGE_API_AT_LEAST_ONCE;
+            case "streaming":
+            case "streaming-inserts":
+            case "streaming_inserts":
+                return BigQueryIO.Write.Method.STREAMING_INSERTS;
+            default:
+                throw new IllegalArgumentException(
+                    "Unsupported bqWriteMethod: '" + bqWriteMethod
+                        + "'. Supported values: fileloads, streaming, storage-write-api, "
+                        + "storage-api-at-least-once");
+        }
+    }
+
+    static boolean requiresStringifiedJson(BigQueryIO.Write.Method method) {
+        return method != BigQueryIO.Write.Method.FILE_LOADS;
+    }
+
+    static Map<String, JsonFieldSpec> extractJsonFieldSpecs(TableSchema schema) {
+        if (schema == null || schema.getFields() == null) {
+            return Collections.emptyMap();
+        }
+        return extractJsonFieldSpecs(schema.getFields());
+    }
+
+    private static Map<String, JsonFieldSpec> extractJsonFieldSpecs(List<TableFieldSchema> fields) {
+        Map<String, JsonFieldSpec> result = new HashMap<>();
+        for (TableFieldSchema field : fields) {
+            if (field == null || field.getName() == null || field.getType() == null) {
+                continue;
+            }
+            String type = field.getType();
+            boolean repeated = REPEATED_MODE.equalsIgnoreCase(field.getMode());
+            if (JSON_TYPE.equalsIgnoreCase(type)) {
+                result.put(
+                    field.getName().toLowerCase(Locale.ROOT), JsonFieldSpec.jsonLeaf(repeated));
+            } else if ((RECORD_TYPE.equalsIgnoreCase(type) || STRUCT_TYPE.equalsIgnoreCase(type))
+                    && field.getFields() != null) {
+                Map<String, JsonFieldSpec> nested = extractJsonFieldSpecs(field.getFields());
+                if (!nested.isEmpty()) {
+                    result.put(
+                        field.getName().toLowerCase(Locale.ROOT),
+                        JsonFieldSpec.recordContainer(repeated, nested));
+                }
+            }
+        }
+        return result;
+    }
+
     /** Parse BigQuery schema from a Json file. */
     private static TableSchema parseSchema(String jsonPath) {
+        return parseSchema(parseJson(jsonPath));
+    }
+
+    /** Parse BigQuery schema from a parsed JSONObject. */
+    static TableSchema parseSchema(JSONObject jsonSchema) {
         TableSchema tableSchema = new TableSchema();
         List<TableFieldSchema> fields = new ArrayList<>();
-
-        JSONObject jsonSchema = parseJson(jsonPath);
 
         JSONArray bqSchemaJsonArray = jsonSchema.getJSONArray(BIGQUERY_SCHEMA);
 
@@ -1086,24 +1408,30 @@ public class BindiegoStreaming {
      * @param inputField Input field to convert.
      * @return TableFieldSchema instance to populate the schema.
      */
-    private static TableFieldSchema convertToTableFieldSchema(JSONObject inputField) {
+    static TableFieldSchema convertToTableFieldSchema(JSONObject inputField) {
+        String type = inputField.getString(TYPE);
         TableFieldSchema field =
             new TableFieldSchema()
                 .setName(inputField.getString(NAME))
-                .setType(inputField.getString(TYPE));
+                .setType(type);
 
-        if (inputField.has(MODE)) {
-        field.setMode(inputField.getString(MODE));
+        if (inputField.has(MODE) && !inputField.isNull(MODE)) {
+            field.setMode(inputField.getString(MODE));
         }
 
-        if (inputField.getString(TYPE) != null && inputField.getString(TYPE).equals(RECORD_TYPE)) {
-        List<TableFieldSchema> nestedFields = new ArrayList<>();
-        JSONArray fieldsArr = inputField.getJSONArray(FIELDS_ENTRY);
-        for (int i = 0; i < fieldsArr.length(); i++) {
-            JSONObject nestedJSON = fieldsArr.getJSONObject(i);
-            nestedFields.add(convertToTableFieldSchema(nestedJSON));
+        if (inputField.has(DESCRIPTION) && !inputField.isNull(DESCRIPTION)) {
+            field.setDescription(inputField.getString(DESCRIPTION));
         }
-        field.setFields(nestedFields);
+
+        if ((RECORD_TYPE.equalsIgnoreCase(type) || STRUCT_TYPE.equalsIgnoreCase(type))
+                && inputField.has(FIELDS_ENTRY)) {
+            List<TableFieldSchema> nestedFields = new ArrayList<>();
+            JSONArray fieldsArr = inputField.getJSONArray(FIELDS_ENTRY);
+            for (int i = 0; i < fieldsArr.length(); i++) {
+                JSONObject nestedJSON = fieldsArr.getJSONObject(i);
+                nestedFields.add(convertToTableFieldSchema(nestedJSON));
+            }
+            field.setFields(nestedFields);
         }
 
         return field;
@@ -1131,7 +1459,7 @@ public class BindiegoStreaming {
         }
     }
 
-    public static void main(String... args) {
+    public static void main(String... args) throws Exception {
         PipelineOptionsFactory.register(BindiegoStreamingOptions.class);
 
         BindiegoStreamingOptions options = PipelineOptionsFactory
@@ -1146,9 +1474,8 @@ public class BindiegoStreaming {
         try {
             run(options);
         } catch (Exception ex) {
-            //System.err.println(ex);
-            //ex.printStackTrace();
             logger.error(ex.getMessage(), ex);
+            throw ex;
         }
     }
 
@@ -1166,6 +1493,10 @@ public class BindiegoStreaming {
     private static final String NAME = "name";
     private static final String TYPE = "type";
     private static final String MODE = "mode";
+    private static final String DESCRIPTION = "description";
     private static final String RECORD_TYPE = "RECORD";
+    private static final String STRUCT_TYPE = "STRUCT";
+    private static final String JSON_TYPE = "JSON";
+    private static final String REPEATED_MODE = "REPEATED";
     private static final String FIELDS_ENTRY = "fields";
 }

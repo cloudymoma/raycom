@@ -194,7 +194,7 @@ public interface BindiegoStreamingOptions
     Boolean getIsBasic();
     void setIsBasic(Boolean value);
 
-    @Description("BigQuery write method in basic mode, streaming or fileloads")
+    @Description("BigQuery write method in basic mode: streaming, fileloads, storage-write-api, or storage-api-at-least-once")
     @Default.String("streaming")
     String getBqWriteMethod();
     void setBqWriteMethod(String value);
