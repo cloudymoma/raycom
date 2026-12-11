@@ -759,6 +759,24 @@
       "name": "collected_traffic_source",
       "type": "RECORD",
       "description": "The collected_traffic_source RECORD contains the traffic source data that was present within the events that were collected."
+    },
+    {
+      "mode": "NULLABLE",
+      "name": "event_props",
+      "type": "JSON",
+      "description": "Flexible event-level properties stored as native BigQuery JSON. Preferred replacement for event_params in new projects."
+    },
+    {
+      "mode": "NULLABLE",
+      "name": "user_props",
+      "type": "JSON",
+      "description": "Flexible user-level properties stored as native BigQuery JSON. Preferred replacement for user_properties in new projects."
+    },
+    {
+      "mode": "NULLABLE",
+      "name": "device_props",
+      "type": "JSON",
+      "description": "Flexible device-level properties stored as native BigQuery JSON. Extends or replaces the fixed device RECORD in new projects."
     }
   ]
 }
