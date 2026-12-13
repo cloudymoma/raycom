@@ -2,7 +2,6 @@ package bindiego;
 
 import  bindiego.BindiegoStreamingOptions;
 
-import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.Serializable;
 import java.nio.charset.StandardCharsets;
@@ -46,7 +45,6 @@ import org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO.Write.WriteDisposition;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryInsertError;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryStorageApiInsertError;
 import org.apache.beam.sdk.io.gcp.bigquery.InsertRetryPolicy;
-import org.apache.beam.sdk.io.gcp.bigquery.TableRowJsonCoder;
 import org.apache.beam.sdk.io.gcp.bigquery.WriteResult;
 import org.apache.beam.sdk.io.gcp.pubsub.PubsubIO;
 import org.apache.beam.sdk.io.gcp.pubsub.PubsubMessage;
@@ -106,7 +104,6 @@ import org.apache.beam.sdk.values.PCollectionView;
 import org.apache.beam.sdk.extensions.avro.coders.AvroCoder;
 import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
-import org.apache.beam.sdk.coders.Coder.Context;
 import org.apache.beam.sdk.util.StreamUtils;
 import org.apache.avro.Schema;
 import org.apache.avro.file.CodecFactory;
@@ -955,7 +952,7 @@ public class BindiegoStreaming {
                             PubsubMessage psmsg = ctx.element();
                             payload = new String(psmsg.getPayload(), StandardCharsets.UTF_8);
 
-                            logger.debug("Extracted payload: " + payload);
+                            logger.debug("Extracted payload: {}", payload);
                             r.get(STR_OUT).output(payload);
                         } catch (Exception ex) {
                             if (null == payload)
@@ -1307,7 +1304,7 @@ public class BindiegoStreaming {
             String dataStr = ctx.element();
             try {
                 TableRow row = decodeAndNormalize(dataStr);
-                logger.debug("Tablerow: " + row.toString());
+                logger.debug("Tablerow: {}", row);
                 ctx.output(row);
             } catch (IOException | NumberFormatException ex) {
                 decodeErrors.inc();

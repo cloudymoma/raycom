@@ -24,7 +24,8 @@ esNumThread := 2
 esIsIgnoreInsecureSSL := false
 isBasic := true
 bqWriteMethod := fileloads # streaming, fileloads, storage-write-api, storage-api-at-least-once
-bq_write_method_norm = $(subst storageapiatleastonce,storage-api-at-least-once,$(subst storagewriteapi,storage-write-api,$(subst file-loads,fileloads,$(subst streaming-inserts,streaming,$(subst _,-,$(strip $(bqWriteMethod)))))))
+bq_write_method_lc = $(shell printf '%s' '$(strip $(bqWriteMethod))' | tr '[:upper:]' '[:lower:]')
+bq_write_method_norm = $(subst storageapiatleastonce,storage-api-at-least-once,$(subst storagewriteapi,storage-write-api,$(subst file-loads,fileloads,$(subst streaming-inserts,streaming,$(subst _,-,$(bq_write_method_lc))))))
 
 clean:
 	@mvn clean
